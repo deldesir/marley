@@ -10,7 +10,7 @@ from frappe.contacts.address_and_contact import load_address_and_contact
 from frappe.contacts.doctype.contact.contact import get_default_contact
 from frappe.model.document import Document
 from frappe.model.naming import set_name_by_naming_series, set_name_from_naming_options
-from frappe.utils import cint, cstr, getdate
+from frappe.utils import cint, cstr, get_user_by_email, getdate
 from frappe.utils.nestedset import get_root_of
 
 from erpnext import get_default_currency
@@ -107,25 +107,12 @@ class Patient(Document):
 			self.language = frappe.db.get_single_value("System Settings", "language")
 
 	def create_website_user(self):
-		filters = {"email": self.email}
-		if self.mobile:
-			filters["mobile_no"] = self.mobile
-		users = frappe.db.get_all(
-			"User",
-			fields=["email", "mobile_no"],
-			or_filters=filters,
-		)
+		existing_user = get_user_by_email(self.email)
+		if existing_user:
+			self.link_existing_user(existing_user)
+			return
 
-		if users and users[0]:
-			message = _("User exists with Email {}").format(frappe.bold(users[0].email))
-
-			if users[0].mobile_no:
-				message += _(", Mobile {}").format(frappe.bold(users[0].mobile_no))
-
-			message += _("<br>Please check email / mobile or disable 'Invite as User' to skip creating User")
-
-			frappe.throw(message, frappe.DuplicateEntryError)
-
+		self.validate_mobile_is_free()
 		user = frappe.get_doc(
 			{
 				"doctype": "User",
@@ -145,6 +132,30 @@ class Patient(Document):
 		user.add_roles("Patient")
 		self.db_set("user_id", user.name)
 
+	def link_existing_user(self, user: str):
+		if frappe.db.exists("Patient", {"user_id": user, "name": ("!=", self.name)}):
+			frappe.throw(
+				_("The user with Email {0} is already linked to another patient").format(
+					frappe.bold(self.email)
+				),
+				frappe.DuplicateEntryError,
+			)
+		if "Patient" not in frappe.get_roles(user):
+			user_doc = frappe.get_doc("User", user)
+			# system-side: staff inviting a patient may not have write access to User
+			user_doc.flags.ignore_permissions = True
+			user_doc.add_roles("Patient")
+		self.db_set("user_id", user)
+
+	def validate_mobile_is_free(self):
+		if self.mobile and frappe.db.exists("User", {"mobile_no": self.mobile}):
+			frappe.throw(
+				_(
+					"User exists with Mobile {0}<br>Please check email / mobile or disable 'Invite as User' to skip creating User"
+				).format(frappe.bold(self.mobile)),
+				frappe.DuplicateEntryError,
+			)
+
 	def autoname(self):
 		patient_name_by = frappe.db.get_single_value("Healthcare Settings", "patient_name_by")
 		if patient_name_by == "Patient Name":
@@ -158,14 +169,9 @@ class Patient(Document):
 		self.set_full_name()
 		name = self.patient_name
 		if frappe.db.get_value("Patient", name):
-			count = frappe.db.sql(
-				"""select ifnull(MAX(CAST(SUBSTRING_INDEX(name, ' ', -1) AS UNSIGNED)), 0) from tabPatient
-				 where name like %s""",
-				f"%{name} - %",
-				as_list=1,
-			)[0][0]
-			count = cint(count) + 1
-			return f"{name} - {cstr(count)}"
+			duplicates = frappe.get_all("Patient", filters={"name": ["like", f"%{name} - %"]}, pluck="name")
+			count = max((cint(duplicate.rsplit(" ", 1)[-1]) for duplicate in duplicates), default=0)
+			return f"{name} - {cstr(count + 1)}"
 
 		return name
 
@@ -386,18 +392,14 @@ def make_invoice(patient, company):
 @frappe.whitelist()
 def get_patient_detail(patient: str) -> dict:
 	frappe.has_permission("Patient", "read", patient, throw=True)
-	patient_dict = frappe.db.sql("""select * from tabPatient where name=%s""", (patient), as_dict=1)
-	if not patient_dict:
+	details = frappe.db.get_value("Patient", patient, "*", as_dict=True)
+	if not details:
 		frappe.throw(_("Patient not found"))
-	vital_sign = frappe.db.sql(
-		"""select * from `tabVital Signs` where patient=%s
-		order by signs_date desc limit 1""",
-		(patient),
-		as_dict=1,
+	vital_sign = frappe.db.get_value(
+		"Vital Signs", {"patient": patient}, "*", order_by="signs_date desc", as_dict=True
 	)
 
-	details = patient_dict[0]
 	if vital_sign:
-		vital_sign[0].pop("inpatient_record")
-		details.update(vital_sign[0])
+		vital_sign.pop("inpatient_record")
+		details.update(vital_sign)
 	return details

@@ -7,6 +7,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import get_link_to_form, getdate, now_datetime
 
+from healthcare.controllers.service_request_controller import STOPPED_STATUSES, validate_order_not_stopped
 from healthcare.healthcare.doctype.nursing_task.nursing_task import NursingTask
 from healthcare.healthcare.doctype.service_request.service_request import (
 	update_service_request_status,
@@ -15,6 +16,7 @@ from healthcare.healthcare.doctype.service_request.service_request import (
 
 class LabTest(Document):
 	def validate(self):
+		validate_order_not_stopped(self)
 		if not self.is_new():
 			self.set_secondary_uom_result()
 
@@ -45,7 +47,7 @@ class LabTest(Document):
 	def after_insert(self):
 		billing_status = frappe.db.get_value("Service Request", self.service_request, "billing_status")
 		if billing_status == "Invoiced":
-			self.db_set("invoiced", True)
+			self.db_set("invoiced", 1)
 
 		if self.template:
 			self.load_test_from_template()
@@ -161,7 +163,7 @@ def create_lab_test_from_encounter(encounter):
 			"Service Request",
 			filters={
 				"order_group": encounter.name,
-				"status": ["!=", "completed-Request Status"],
+				"status": ["not in", ["completed-Request Status", *STOPPED_STATUSES]],
 				"template_dt": "Lab Test Template",
 			},
 			fields=["name"],
@@ -192,7 +194,7 @@ def create_lab_test_from_invoice(sales_invoice):
 	lab_tests_created = False
 	invoice = frappe.get_doc("Sales Invoice", sales_invoice)
 	if invoice and invoice.patient:
-		patient = frappe.get_doc("Patient", invoice.patient)
+		patients = {}
 		for item in invoice.items:
 			lab_test_created = 0
 			if item.reference_dt == "Service Request":
@@ -204,8 +206,16 @@ def create_lab_test_from_invoice(sales_invoice):
 			if lab_test_created != 1:
 				template = get_lab_test_template(item.item_code)
 				if template:
+					patient_name = item.patient or invoice.patient
+					if patient_name not in patients:
+						patients[patient_name] = frappe.get_doc("Patient", patient_name)
 					lab_test = create_lab_test_doc(
-						invoice.ref_practitioner, patient, template, invoice.company, True, item.service_unit
+						invoice.ref_practitioner,
+						patients[patient_name],
+						template,
+						invoice.company,
+						True,
+						item.service_unit,
 					)
 					if item.reference_dt == "Service Request":
 						lab_test.service_request = item.reference_dn
@@ -451,21 +461,3 @@ def get_lab_test_prescribed(patient: str) -> list[tuple]:
 		.where(sr.template_dt == "Lab Test Template")
 		.orderby(sr.creation, order=frappe.qb.desc)
 	).run()
-	# return frappe.db.sql(
-	# 	"""
-	# 		select
-	# 			sr.template_dn as lab_test_code,
-	# 			sr.order_group,
-	# 			sr.invoiced,
-	# 			sr.practitioner as practitioner,
-	# 			sr.order_date as encounter_date,
-	# 			sr.name,
-	# 			sr.insurance_policy,
-	# 			sr.insurance_payor
-	# 		from
-	# 			`tabService Request` sr
-	# 		where
-	# 			sr.patient=%s
-	# 			and sr.status!=%s
-	# 			and sr.template_dt=%s
-	# 	""", (patient, "Completed", "Lab Test Template"))
